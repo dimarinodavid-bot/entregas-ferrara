@@ -58,10 +58,12 @@ function actividadDemo() {
       const fotos = [...(eq.prestamos || []).flatMap((p) => [...(p.fotos_entrega || []), ...(p.fotos_devolucion || [])]),
         ...(eq.incidencias || []).flatMap((i) => [...(i.fotos || []), ...(i.fotos_resolucion || [])])];
       const ult = act[act.length - 1];
+      // Como en el servidor: lo más reciente entre conexiones y datos introducidos
+      const fechas = [...act, ...vales, ...(eq.prestamos || []), ...(eq.incidencias || [])].map((x) => x.creado).filter(Boolean).sort();
       return [{
         email, nombre: LS.get('nombre', ''), rol: LS.get('demo_rol', 'admin'), subcontrata_id: null,
         ultimo_login: act.filter((a) => a.accion === 'inicio_sesion').pop()?.creado || null,
-        ultima_actividad: ult?.creado || null, ultimo_dispositivo: ult?.dispositivo || null, ultima_version: ult?.version || null,
+        ultima_actividad: fechas[fechas.length - 1] || null, ultimo_dispositivo: ult?.dispositivo || null, ultima_version: ult?.version || null,
         conexiones_30d: con.length, dias_activos_30d: new Set(act.filter((a) => new Date(a.creado) > hace30).map((a) => a.creado.slice(0, 10))).size,
         vales: vales.filter((v) => v.clase === 'entrega').length, lineas: ents.length, devoluciones: vales.filter((v) => v.clase === 'devolucion').length,
         excesos: ents.filter((e) => e.requiere_aprobacion).length,
