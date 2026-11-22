@@ -4,7 +4,7 @@
 
 const CFG = window.APP_CONFIG || {};
 const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
-const VERSION = '3.1';
+const VERSION = '3.2';
 // Enlace del correo de recuperación de contraseña (se lee antes de que Supabase limpie la URL)
 const URL_HASH = new URLSearchParams(location.hash.slice(1));
 const RECOVERY = URL_HASH.get('type') === 'recovery';
@@ -705,6 +705,7 @@ function renderMas() {
       <div id="reparto"></div>
 
       <h2>Usuarios</h2>
+      <button class="btn ghost block" data-actividad>👥 Ver actividad de usuarios</button>
       <p class="muted small">${DEMO ? 'En la demo puedes cambiar tu propio rol para probar cómo lo ve cada usuario.' : 'Para añadir a alguien, créalo en Supabase → Authentication → Add user. Aparecerá aquí con rol “Consulta”.'}</p>
       <div id="usuarios" class="list"><div class="spin">Cargando…</div></div>
 
@@ -731,7 +732,10 @@ function renderMas() {
   $('#btn-xls').onclick = exportExcel;
   $('#my-name').onchange = (e) => LS.set('nombre', e.target.value.trim());
   if ($('#btn-inst')) $('#btn-inst').onclick = async () => { installEvt.prompt(); installEvt = null; };
-  if ($('#btn-out')) $('#btn-out').onclick = async () => { await API.signOut(); LS.set('cache', null); location.reload(); };
+  if ($('#btn-out')) $('#btn-out').onclick = async () => {
+    await API.registrarActividad('cierre_sesion').catch(() => {});
+    await API.signOut(); LS.set('cache', null); location.reload();
+  };
   if ($('#btn-clave')) $('#btn-clave').onclick = () => renderNuevaClave();
   if ($('#btn-reset')) $('#btn-reset').onclick = () => {
     if (confirm('¿Borrar todos los datos de la demo en este dispositivo?')) { ['demo_db', 'cola', 'vale', 'cache', 'demo_rol', 'demo_offline'].forEach((k) => localStorage.removeItem('ent_' + k)); location.reload(); }
@@ -825,6 +829,7 @@ function renderSheet() {
   else if (sheet.kind === 'draft') renderDraftSheet();
   else if (sheet.kind === 'vale') renderValeSheet();
   else if (sheet.kind === 'equipo') renderEquipoSheet();
+  else if (sheet.kind === 'actividad') renderActividadSheet();
   if (focused && $('#' + focused, $('#sheet'))) $('#' + focused, $('#sheet')).focus();
 }
 const sheetHead = (title, sub) => `<div class="grab"></div><button class="close" data-close aria-label="Cerrar">×</button>
@@ -1181,6 +1186,7 @@ async function onBomFile(e) {
       $('#bom-ok').disabled = true; $('#bom-ok').textContent = 'Importando…';
       try {
         const r = await API.importar(p.items, rev, p.tipos);
+        registrar('importar_bom', `${rev} · ${p.items.length} códigos`);
         await loadAll(); renderMas();
         toast(`BOM ${rev} importado: ${r.nuevos} nuevos, ${r.modificados} modificados, ${r.desactivados} fuera de BOM`);
       } catch (err) { toast('Error al importar: ' + err.message); $('#bom-ok').disabled = false; $('#bom-ok').textContent = 'Reintentar'; }
@@ -1275,6 +1281,7 @@ async function exportExcel() {
     }
 
     await hojasEquipos(wb);
+    await hojaActividad(wb);
 
     const now = new Date();
     XLSX.utils.book_append_sheet(wb, sheetFrom([
@@ -1290,6 +1297,7 @@ async function exportExcel() {
     const pad = (n) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
     XLSX.writeFile(wb, `Entregas_FerraraBrancole_${stamp}.xlsx`, { cellDates: true });
+    registrar('reporte_excel');
   } catch (e) {
     toast(isNetErr(e) ? 'Sin conexión: el reporte necesita cobertura.' : 'Error al generar el reporte: ' + e.message);
   } finally {
@@ -1319,6 +1327,8 @@ function renderLogin(err = '') {
     try {
       S.user = await API.signIn(email, $('#l-pass').value);
       LS.set('last_email', email);
+      registrar('inicio_sesion');
+      LS.set('ult_apertura', Date.now()); // el inicio de sesión ya cuenta como conexión
       await start();
     } catch (er) { renderLogin(er.message === 'Invalid login credentials' ? 'Correo o contraseña incorrectos.' : er.message); }
   };
@@ -1413,6 +1423,7 @@ async function start() {
     return;
   }
   S.resFiltro = S.valFiltro = S.me.rol === 'subcontrata' ? S.me.subcontrata_id : 0;
+  registrarApertura();
   $('#proj-name').textContent = S.ajustes.proyecto || CFG.PROYECTO || '';
   $('#tabs').hidden = false;
   $('#tab-entregar').hidden = !can.registrar();
@@ -1421,7 +1432,7 @@ async function start() {
   if (!started) {
     started = true;
     API.subscribe(scheduleRefresh, setConn);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flushCola().then(avisarEnviados); scheduleRefresh('materiales'); } });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flushCola().then(avisarEnviados); scheduleRefresh('materiales'); registrarApertura(); } });
     window.addEventListener('online', () => { setConn('ok'); flushCola().then(avisarEnviados); scheduleRefresh('materiales'); });
     window.addEventListener('offline', () => setConn('off'));
   }

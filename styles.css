@@ -246,6 +246,12 @@ body.has-vale .toast { bottom: calc(var(--tabs-h) + var(--safe-b) + 76px); }
 .visor img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .seg button small { font-weight: 500; font-size: 10px; }
 
+/* v3.2: actividad de usuarios */
+.act-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
+.act-grid div { background: var(--bg); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; }
+.act-grid b { font-size: 17px; }
+.act-grid span { font-size: 11px; color: var(--muted); line-height: 1.2; }
+
 /* Vale imprimible */
 #print-area { display: none; }
 @media print {
