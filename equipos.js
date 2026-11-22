@@ -32,7 +32,13 @@ function equiposSupabase(sb) {
       ]);
       return { equipos: ok(e), prestamos: ok(p), incidencias: ok(i) };
     },
-    async eqGuardar(e) { ok(await sb.from('equipos').upsert(e)); },
+    // Alta con insert y cambios con update: un upsert parcial (p. ej. solo "activo") falla por el nombre obligatorio
+    async eqGuardar(e, nuevo) {
+      if (nuevo) ok(await sb.from('equipos').insert(e));
+      else { const { id, ...campos } = e; ok(await sb.from('equipos').update(campos).eq('id', id)); }
+    },
+    async eqEliminar(id) { ok(await sb.rpc('eliminar_equipo', { p_id: id })); },
+    async eqEditarPrestamo(p) { ok(await sb.rpc('editar_prestamo', { p })); },
     async eqEntregar(p) { ok(await sb.rpc('entregar_equipo', { p })); },
     async eqDevolver(p) { ok(await sb.rpc('devolver_equipo', { p })); },
     async eqIncidencia(p) { ok(await sb.rpc('reportar_incidencia', { p })); },
@@ -76,6 +82,26 @@ function equiposDemo() {
       red(); exigir(['admin', 'almacen'], 'Tu usuario no puede dar de alta ni editar equipos');
       const db = load(); const i = db.equipos.findIndex((x) => x.id === e.id);
       if (i >= 0) db.equipos[i] = { ...db.equipos[i], ...e }; else db.equipos.push({ activo: true, creado: now(), ...e });
+      save(db);
+    },
+    async eqEliminar(id) {
+      red(); exigir(['admin'], 'Solo un administrador puede eliminar equipos');
+      const db = load();
+      if (db.prestamos.some((p) => p.equipo_id === id) || db.incidencias.some((x) => x.equipo_id === id)) {
+        throw new Error('Este equipo tiene entregas o incidencias: dalo de baja en lugar de eliminarlo');
+      }
+      db.equipos = db.equipos.filter((x) => x.id !== id);
+      save(db);
+    },
+    async eqEditarPrestamo(p) {
+      red(); exigir(['admin'], 'Solo un administrador puede editar entregas');
+      const db = load(); const pr = db.prestamos.find((x) => x.id === p.id);
+      if (!pr) throw new Error('La entrega no existe');
+      const dev = pr.fecha_devolucion ? p.fecha_devolucion || pr.fecha_devolucion : null;
+      if (dev && dev < (p.fecha_entrega || pr.fecha_entrega)) throw new Error('La fecha de devolución es anterior a la de entrega');
+      const { id, ...campos } = p;
+      if (!pr.fecha_devolucion) for (const k of ['fecha_devolucion', 'devuelve', 'recibe_devolucion', 'horas_fin', 'obs_devolucion', 'fotos_devolucion']) delete campos[k];
+      Object.assign(pr, campos);
       save(db);
     },
     async eqEntregar(p) {
@@ -227,9 +253,12 @@ async function cargarFotos(root) {
   $$('img[data-path]', root).forEach((i) => { if (!i.getAttribute('src') && fotoSrc(i.dataset.path)) i.src = fotoSrc(i.dataset.path); });
 }
 
-function fotosPicker(key) {
+// existKey: fotos ya guardadas (rutas) que se pueden quitar al editar
+function fotosPicker(key, existKey) {
   const arr = sheet.f[key];
+  const prev = existKey ? sheet.f[existKey] : [];
   return `<div class="fotos">
+    ${prev.map((p, i) => { const s = fotoSrc(p); return `<div class="ft"><img data-path="${esc(p)}" ${s ? `src="${esc(s)}"` : ''} alt="Foto" data-visor><button type="button" class="ft-del" data-fdelx="${existKey}:${i}" aria-label="Quitar">×</button></div>`; }).join('')}
     ${arr.map((f, i) => `<div class="ft"><img src="${f.url}" alt="Foto" data-visor><button type="button" class="ft-del" data-fdel="${key}:${i}" aria-label="Quitar">×</button></div>`).join('')}
     <label class="ft add"><input type="file" accept="image/*" capture="environment" data-fadd="${key}" hidden><b>📷</b><span>Cámara</span></label>
     <label class="ft add"><input type="file" accept="image/*" multiple data-fadd="${key}" hidden><b>🖼</b><span>Galería</span></label>
@@ -324,6 +353,16 @@ function prepararForm(modo, extra = {}) {
       const i = EQ.incidencias.find((x) => x.id === extra.incId) || {};
       return { incId: extra.incId, estado: i.estado === 'abierta' ? 'en_reparacion' : i.estado || 'en_reparacion', fecha: today(), resolucion: i.resolucion || '', coste: i.coste ?? '', fuera: !!i.fuera_servicio, fotos: [] };
     },
+    editarEntrega: () => {
+      const p = EQ.prestamos.find((x) => x.id === extra.prId) || {};
+      return {
+        prId: p.id, cerrado: !!p.fecha_devolucion, dest: p.subcontrata_id ?? 0, ubicacion: p.ubicacion || '', fecha: p.fecha_entrega,
+        entrega: p.entregado_por || '', recibe: p.recibe || '', horas: p.horas_inicio ?? '', obs: p.obs_entrega || '',
+        fotosE: [...(p.fotos_entrega || [])], fotos: [],
+        fechaDev: p.fecha_devolucion || '', devuelve: p.devuelve || '', recibeDev: p.recibe_devolucion || '', horasFin: p.horas_fin ?? '',
+        obsDev: p.obs_devolucion || '', fotosDE: [...(p.fotos_devolucion || [])], fotosDev: [],
+      };
+    },
     ver: () => null,
   }[modo]();
 }
@@ -334,7 +373,8 @@ function renderEquipoSheet() {
   if (sheet.id && !e) return closeSheet();
   const titulo = e ? e.nombre : 'Nuevo equipo';
   const sub = e ? [CATS[e.categoria]?.[0], e.codigo].filter(Boolean).join(' · ') : '';
-  const cuerpo = { ver: eqVer, editar: eqFormEditar, entregar: eqFormEntregar, devolver: eqFormDevolver, incidencia: eqFormIncidencia, resolver: eqFormResolver }[sheet.modo];
+  const cuerpo = { ver: eqVer, editar: eqFormEditar, entregar: eqFormEntregar, devolver: eqFormDevolver, incidencia: eqFormIncidencia,
+    resolver: eqFormResolver, editarEntrega: eqFormEditarEntrega }[sheet.modo];
   sh.innerHTML = sheetHead(titulo, sub) + cuerpo(e);
   $('h3', sh).classList.add('eq-title');
   cargarFotos(sh);
@@ -370,7 +410,7 @@ function eqVer(e) {
         <div class="small">Desde ${fday(s.p.fecha_entrega)} · Entrega: ${esc(s.p.entregado_por || '—')} · Recibe: ${esc(s.p.recibe || '—')}${s.p.horas_inicio != null ? ` · Horómetro ${fmt(s.p.horas_inicio)} h` : ''}</div>
         ${s.p.obs_entrega ? `<div class="small">“${esc(s.p.obs_entrega)}”</div>` : ''}
         ${fotosHtml(s.p.fotos_entrega)}
-        <div class="row" style="justify-content:flex-end;margin-top:6px"><button class="btn sm ghost" data-acta="${s.p.id}">🖨 Acta</button></div>
+        <div class="row" style="justify-content:flex-end;margin-top:6px">${can.admin() ? `<button class="btn sm ghost" data-editpr="${s.p.id}">✎ Editar</button>` : ''}<button class="btn sm ghost" data-acta="${s.p.id}">🖨 Acta</button></div>
       </div>` : ''}
 
     <div class="eq-acciones">
@@ -405,13 +445,39 @@ function eqVer(e) {
         ${p.fotos_entrega?.length ? `<div class="small" style="margin-top:6px">Fotos de entrega</div>${fotosHtml(p.fotos_entrega)}` : ''}
         ${p.fotos_devolucion?.length ? `<div class="small" style="margin-top:6px">Fotos de devolución</div>${fotosHtml(p.fotos_devolucion)}` : ''}
         ${p.obs_devolucion ? `<div class="small">“${esc(p.obs_devolucion)}”</div>` : ''}
-        <div class="row" style="justify-content:flex-end;margin-top:6px"><button class="btn sm ghost" data-acta="${p.id}">🖨 Acta</button></div>
+        <div class="row" style="justify-content:flex-end;margin-top:6px">${can.admin() ? `<button class="btn sm ghost" data-editpr="${p.id}">✎ Editar</button>` : ''}<button class="btn sm ghost" data-acta="${p.id}">🖨 Acta</button></div>
       </div>`).join('')}</div>` : '<p class="muted small">Todavía no se ha devuelto nunca.</p>'}
 
     ${canEq.gestionar() ? `
       <button class="btn ghost block" data-modo="editar" style="margin-top:16px">✎ Editar datos del equipo</button>
       ${s.baja ? '<button class="btn ghost block" data-eqalta style="margin-top:8px">Volver a dar de alta</button>'
-        : !s.p ? '<button class="btn ghost block" data-eqbaja style="margin-top:8px">Dar de baja (devuelto al proveedor)</button>' : ''}` : ''}`;
+        : !s.p ? '<button class="btn ghost block" data-eqbaja style="margin-top:8px">Dar de baja (devuelto al proveedor)</button>' : ''}` : ''}
+    ${can.admin() && !hist.length && !incs.length ? '<button class="btn bad block" data-eqdel style="margin-top:8px">🗑 Eliminar equipo (creado por error)</button>' : ''}`;
+}
+
+function eqFormEditarEntrega(e) {
+  const maq = e.categoria === 'maquinaria';
+  return `
+    <h2>Editar entrega</h2>
+    <div class="field"><label>Destino</label>${subSet('dest', '🏗 En obra / uso propio')}</div>
+    ${fld('Ubicación / zona', 'ubicacion')}
+    ${fld('Fecha de entrega', 'fecha', 'type="date"')}
+    ${fld('Entrega', 'entrega')}
+    ${fld('Recibe', 'recibe')}
+    ${maq ? fld('Horómetro al entregar (h)', 'horas', 'inputmode="decimal"') : ''}
+    ${area('Observaciones de la entrega', 'obs')}
+    <div class="field"><label>Fotos de la entrega</label>${fotosPicker('fotos', 'fotosE')}</div>
+    ${sheet.f.cerrado ? `
+      <h2>Devolución</h2>
+      ${fld('Fecha de devolución', 'fechaDev', 'type="date"')}
+      ${fld('Devuelve', 'devuelve')}
+      ${fld('Recibe', 'recibeDev')}
+      ${maq ? fld('Horómetro al devolver (h)', 'horasFin', 'inputmode="decimal"') : ''}
+      ${area('Observaciones de la devolución', 'obsDev')}
+      <div class="field"><label>Fotos de la devolución</label>${fotosPicker('fotosDev', 'fotosDE')}</div>` : ''}
+    <div id="eq-err"></div>
+    <button class="btn block" data-enviar="editarEntrega" style="margin-top:14px">Guardar cambios</button>
+    ${btnVolver()}`;
 }
 
 function eqFormEditar(e) {
@@ -513,6 +579,8 @@ async function enviarEq(accion, btn) {
   if (accion === 'devolver' && (!f.fecha || !f.devuelve.trim() || !f.recibe.trim())) return err('Completa la fecha, quién devuelve y quién recibe.');
   if (accion === 'devolver' && String(f.danos) === 'true' && !f.obs.trim()) return err('Describe los daños.');
   if (accion === 'incidencia' && !f.desc.trim()) return err('Describe qué ha pasado.');
+  if (accion === 'editarEntrega' && (!f.fecha || (f.cerrado && !f.fechaDev))) return err('Las fechas no pueden quedar vacías.');
+  if (accion === 'editarEntrega' && f.cerrado && f.fechaDev < f.fecha) return err('La fecha de devolución es anterior a la de entrega.');
   if (['entregar', 'devolver', 'incidencia'].includes(accion) && !f.fotos.length && !confirm('No has añadido fotos. ¿Guardar sin fotos?')) return;
 
   sheet.busy = true; btn.disabled = true;
@@ -524,8 +592,19 @@ async function enviarEq(accion, btn) {
       const fecha = (v) => v || null;
       await API.eqGuardar({ id, nombre: f.nombre.trim(), categoria: f.categoria, codigo: f.codigo.trim() || null, modelo: f.modelo.trim() || null,
         matricula: f.matricula.trim() || null, proveedor: f.proveedor.trim() || null, inicio_alquiler: fecha(f.inicio_alquiler),
-        fin_alquiler: fecha(f.fin_alquiler), observaciones: f.observaciones.trim() || null });
+        fin_alquiler: fecha(f.fin_alquiler), observaciones: f.observaciones.trim() || null }, !sheet.id);
       sheet.id = id;
+    } else if (accion === 'editarEntrega') {
+      const nuevasE = await subirFotos(e.id, 'entrega', f.fotos, prog);
+      const nuevasD = f.cerrado ? await subirFotos(e.id, 'devolucion', f.fotosDev, prog) : [];
+      const num = (v) => (v === '' || v == null ? null : parseNum(v));
+      const txt = (v) => String(v ?? '').trim() || null;
+      await API.eqEditarPrestamo({
+        id: f.prId, subcontrata_id: f.dest || null, ubicacion: txt(f.ubicacion), fecha_entrega: f.fecha, entregado_por: txt(f.entrega),
+        recibe: txt(f.recibe), horas_inicio: num(f.horas), obs_entrega: txt(f.obs), fotos_entrega: [...f.fotosE, ...nuevasE],
+        ...(f.cerrado ? { fecha_devolucion: f.fechaDev, devuelve: txt(f.devuelve), recibe_devolucion: txt(f.recibeDev), horas_fin: num(f.horasFin),
+          obs_devolucion: txt(f.obsDev), fotos_devolucion: [...f.fotosDE, ...nuevasD] } : {}),
+      });
     } else if (accion === 'entregar') {
       const fotos = await subirFotos(e.id, 'entrega', f.fotos, prog);
       await API.eqEntregar({ id: uuid(), equipo_id: e.id, subcontrata_id: f.dest || null, ubicacion: f.ubicacion.trim() || null, fecha_entrega: f.fecha,
@@ -555,16 +634,27 @@ async function enviarEq(accion, btn) {
   prepararForm('ver');
   renderSheet();
   renderEquiposList();
-  toast({ editar: 'Equipo guardado', entregar: 'Entrega registrada', devolver: 'Devolución registrada', incidencia: 'Incidencia enviada', resolver: 'Incidencia actualizada' }[accion]);
+  toast({ editar: 'Equipo guardado', editarEntrega: 'Entrega actualizada', entregar: 'Entrega registrada', devolver: 'Devolución registrada', incidencia: 'Incidencia enviada', resolver: 'Incidencia actualizada' }[accion]);
 }
 
 async function bajaEquipo(alta) {
   const e = eqById(sheet.id);
   if (!alta && !confirm(`¿Dar de baja "${e.nombre}"? Queda en el historial pero no se podrá entregar.`)) return;
   try {
-    await API.eqGuardar({ id: e.id, activo: !!alta, baja_fecha: alta ? null : today() });
+    await API.eqGuardar({ id: e.id, activo: !!alta, baja_fecha: alta ? null : today() }, false);
     await loadEquipos(); renderSheet(); renderEquiposList();
     toast(alta ? 'Equipo dado de alta de nuevo' : 'Equipo dado de baja');
+  } catch (er) { toast('Error: ' + er.message); }
+}
+
+// Solo para equipos creados por error: sin entregas ni incidencias
+async function eliminarEquipo() {
+  const e = eqById(sheet.id);
+  if (!confirm(`¿Eliminar "${e.nombre}"? Se borra del todo y no se puede deshacer.`)) return;
+  try {
+    await API.eqEliminar(e.id);
+    closeSheet(); await loadEquipos(); renderEquiposList();
+    toast('Equipo eliminado');
   } catch (er) { toast('Error: ' + er.message); }
 }
 
@@ -588,7 +678,14 @@ document.addEventListener('click', (ev) => {
   }
   const fd = t.closest('[data-fdel]');
   if (fd) { const [k, i] = fd.dataset.fdel.split(':'); sheet.f[k].splice(Number(i), 1); return renderSheet(); }
+  const fx = t.closest('[data-fdelx]');
+  if (fx) {
+    if (!confirm('¿Quitar esta foto de la entrega?')) return;
+    const [k, i] = fx.dataset.fdelx.split(':'); sheet.f[k].splice(Number(i), 1); return renderSheet();
+  }
+  const ep = t.closest('[data-editpr]'); if (ep) { prepararForm('editarEntrega', { prId: ep.dataset.editpr }); return renderSheet(); }
   const en = t.closest('[data-enviar]'); if (en) return enviarEq(en.dataset.enviar, en);
+  if (t.closest('[data-eqdel]')) return eliminarEquipo();
   if (t.closest('[data-eqbaja]')) return bajaEquipo(false);
   if (t.closest('[data-eqalta]')) return bajaEquipo(true);
 });
@@ -603,7 +700,8 @@ document.addEventListener('change', async (ev) => {
   if (!key || sheet?.kind !== 'equipo') return;
   const files = [...ev.target.files];
   const e = eqById(sheet.id);
-  const etiqueta = { entregar: 'Entrega', devolver: 'Devolución', incidencia: 'Incidencia', resolver: 'Reparación' }[sheet.modo] || '';
+  const etiqueta = sheet.modo === 'editarEntrega' ? (key === 'fotosDev' ? 'Devolución' : 'Entrega')
+    : { entregar: 'Entrega', devolver: 'Devolución', incidencia: 'Incidencia', resolver: 'Reparación' }[sheet.modo] || '';
   for (const file of files) {
     try { sheet.f[key].push(await procesarFoto(file, `${e?.nombre || ''} · ${etiqueta}`)); }
     catch (er) { toast(er.message); }

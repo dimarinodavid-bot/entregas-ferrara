@@ -4,7 +4,7 @@
 
 const CFG = window.APP_CONFIG || {};
 const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
-const VERSION = '3.0';
+const VERSION = '3.1';
 // Enlace del correo de recuperación de contraseña (se lee antes de que Supabase limpie la URL)
 const URL_HASH = new URLSearchParams(location.hash.slice(1));
 const RECOVERY = URL_HASH.get('type') === 'recovery';
