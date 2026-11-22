@@ -93,25 +93,28 @@ Object.assign(API, DEMO ? actividadDemo() : actividadSupabase(API._sb));
 function registrar(accion, detalle) {
   API.registrarActividad(accion, detalle).catch(() => {});
 }
-// Una "apertura" como mucho cada 30 minutos por móvil
-function registrarApertura() {
-  const ult = LS.get('ult_apertura', 0);
-  if (Date.now() - ult < 30 * 60000) return;
-  LS.set('ult_apertura', Date.now());
+// "App abierta": cada vez que se arranca la app, y cada vez que se vuelve a ella tras
+// estar al menos VUELTA_MIN minutos en segundo plano (cambiar un momento a WhatsApp no cuenta)
+const VUELTA_MIN = 5;
+let aperturaHecha = false;   // el arranque se registra una vez por carga (o lo sustituye el inicio de sesión)
+let ocultaDesde = null;
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') ocultaDesde = Date.now(); });
+
+function registrarArranque() {
+  if (aperturaHecha) return;
+  aperturaHecha = true;
   registrar('apertura');
+}
+function registrarVuelta() {
+  const fuera = ocultaDesde ? Date.now() - ocultaDesde : 0;
+  ocultaDesde = null;
+  if (fuera >= VUELTA_MIN * 60000) registrar('apertura');
 }
 
 /* ------------------------------------------------------------------ */
 /* Panel de actividad (hoja inferior)                                  */
 /* ------------------------------------------------------------------ */
-function haceCuanto(iso) {
-  if (!iso) return 'nunca';
-  const min = Math.round((Date.now() - new Date(iso)) / 60000);
-  if (min < 2) return 'ahora mismo';
-  if (min < 60) return `hace ${min} min`;
-  const h = Math.round(min / 60); if (h < 24) return `hace ${h} h`;
-  const d = Math.round(h / 24); return d === 1 ? 'ayer' : `hace ${d} días`;
-}
+const fechaHora = (iso) => (iso ? new Date(iso).toLocaleString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'nunca');
 
 async function abrirActividad(email = null) {
   openSheet({ kind: 'actividad', email, datos: null, hist: null });
@@ -145,7 +148,7 @@ function renderResumenActividad(sh) {
         <div class="row"><b class="grow">${esc(u.nombre || u.email)}</b><span class="pill p">${esc(ROLES[u.rol] || u.rol)}</span></div>
         <div class="desc">${esc(u.email)}${u.rol === 'subcontrata' && u.subcontrata_id ? ' · ' + esc(subName(u.subcontrata_id)) : ''}</div>
         <div class="meta">
-          <span>Último acceso: <b>${haceCuanto(ult)}</b></span>
+          <span>Último acceso: <b>${fechaHora(ult)}</b></span>
           ${dias > INACTIVO_DIAS ? `<span class="pill w">${ult ? 'Inactivo' : 'Nunca ha entrado'}</span>` : ''}
           ${viejo ? `<span class="pill x">App v${esc(u.ultima_version)} sin actualizar</span>` : ''}
         </div>
@@ -163,7 +166,8 @@ function renderResumenActividad(sh) {
         </div>
       </button>`;
     }).join('')}</div>
-    <p class="muted small">Conexiones: cada vez que alguien abre la app (como mucho una cada 30 minutos por móvil) o inicia sesión.
+    <p class="muted small">Conexiones: cada inicio de sesión y cada vez que se abre la app (también al volver a ella tras ${VUELTA_MIN} minutos o más en otra app).
+      Último acceso: lo más reciente entre conexiones, datos introducidos y uso de la sesión.
       “Inactivo”: más de ${INACTIVO_DIAS} días sin entrar. Toca un usuario para ver su historial.</p>`);
 }
 
@@ -177,7 +181,7 @@ function renderHistorial(sh) {
       : `<div class="list">${h.map((a) => {
         const [ico, txt] = ACCIONES[a.tipo] || ['•', a.tipo];
         return `<div class="mov act-row">
-          <div class="top-line"><span>${esc(fdate(a.creado))}</span><span>${ico}</span></div>
+          <div class="top-line"><span>${esc(fechaHora(a.creado))}</span><span>${ico}</span></div>
           <div><b>${esc(txt)}</b>${a.texto ? ` · ${esc(a.texto)}` : ''}</div>
           ${a.dispositivo ? `<div class="muted small">${esc(a.dispositivo)}</div>` : ''}
         </div>`;

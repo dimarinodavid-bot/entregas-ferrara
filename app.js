@@ -4,7 +4,7 @@
 
 const CFG = window.APP_CONFIG || {};
 const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
-const VERSION = '3.2';
+const VERSION = '3.3';
 // Enlace del correo de recuperación de contraseña (se lee antes de que Supabase limpie la URL)
 const URL_HASH = new URLSearchParams(location.hash.slice(1));
 const RECOVERY = URL_HASH.get('type') === 'recovery';
@@ -1328,7 +1328,7 @@ function renderLogin(err = '') {
       S.user = await API.signIn(email, $('#l-pass').value);
       LS.set('last_email', email);
       registrar('inicio_sesion');
-      LS.set('ult_apertura', Date.now()); // el inicio de sesión ya cuenta como conexión
+      aperturaHecha = true; // el inicio de sesión ya cuenta como conexión
       await start();
     } catch (er) { renderLogin(er.message === 'Invalid login credentials' ? 'Correo o contraseña incorrectos.' : er.message); }
   };
@@ -1423,7 +1423,7 @@ async function start() {
     return;
   }
   S.resFiltro = S.valFiltro = S.me.rol === 'subcontrata' ? S.me.subcontrata_id : 0;
-  registrarApertura();
+  registrarArranque();
   $('#proj-name').textContent = S.ajustes.proyecto || CFG.PROYECTO || '';
   $('#tabs').hidden = false;
   $('#tab-entregar').hidden = !can.registrar();
@@ -1432,7 +1432,7 @@ async function start() {
   if (!started) {
     started = true;
     API.subscribe(scheduleRefresh, setConn);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flushCola().then(avisarEnviados); scheduleRefresh('materiales'); registrarApertura(); } });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flushCola().then(avisarEnviados); scheduleRefresh('materiales'); registrarVuelta(); } });
     window.addEventListener('online', () => { setConn('ok'); flushCola().then(avisarEnviados); scheduleRefresh('materiales'); });
     window.addEventListener('offline', () => setConn('off'));
   }
@@ -1454,7 +1454,8 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sheet) closeSheet(); });
 
-(async function init() {
+// Arrancar cuando ya estén cargados todos los scripts (equipos.js, actividad.js), que start() usa
+document.addEventListener('DOMContentLoaded', async function init() {
   $('#proj-name').textContent = CFG.PROYECTO || '';
   if (DEMO) $('#demo-banner').hidden = false;
   setConn('mid');
@@ -1473,4 +1474,4 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sheet) c
   } catch (e) {
     view().innerHTML = `<div class="alert bad">No se pudo conectar: ${esc(e.message)}</div>`;
   }
-})();
+});
