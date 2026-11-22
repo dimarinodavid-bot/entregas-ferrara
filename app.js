@@ -4,7 +4,7 @@
 
 const CFG = window.APP_CONFIG || {};
 const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
-const VERSION = '3.3';
+const VERSION = '3.4';
 // Enlace del correo de recuperación de contraseña (se lee antes de que Supabase limpie la URL)
 const URL_HASH = new URLSearchParams(location.hash.slice(1));
 const RECOVERY = URL_HASH.get('type') === 'recovery';
@@ -727,11 +727,13 @@ function renderMas() {
       : `<h2>Sesión</h2>
       <button class="btn ghost block" id="btn-clave">Cambiar contraseña</button>
       <button class="btn ghost block" id="btn-out" style="margin-top:8px">Cerrar sesión</button>`}
-    <p class="muted small" style="text-align:center;margin-top:24px">v${VERSION}</p>`;
+    <button class="btn ghost block" id="btn-upd" style="margin-top:24px">🔄 Buscar actualización</button>
+    <p class="muted small" style="text-align:center;margin-top:8px">v${VERSION}</p>`;
 
   $('#btn-xls').onclick = exportExcel;
   $('#my-name').onchange = (e) => LS.set('nombre', e.target.value.trim());
   if ($('#btn-inst')) $('#btn-inst').onclick = async () => { installEvt.prompt(); installEvt = null; };
+  $('#btn-upd').onclick = (e) => buscarActualizacion(e.currentTarget);
   if ($('#btn-out')) $('#btn-out').onclick = async () => {
     await API.registrarActividad('cierre_sesion').catch(() => {});
     await API.signOut(); LS.set('cache', null); location.reload();
@@ -1454,12 +1456,48 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sheet) closeSheet(); });
 
+/* ------------------------------------------------------------------ */
+/* Actualizaciones de la app                                           */
+/* ------------------------------------------------------------------ */
+let swReg = null;
+function registrarSW() {
+  if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+  const habiaControl = !!navigator.serviceWorker.controller;
+  let recargando = false;
+  // Cuando se activa una versión nueva: recargar si no hay nada a medias; si lo hay, avisar
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!habiaControl || recargando) return; // primera instalación: no hace falta recargar
+    const recargar = () => { recargando = true; location.reload(); };
+    if (!sheet && !flushing) recargar();
+    else toast('Hay una versión nueva de la app', { label: 'Actualizar', fn: recargar });
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+    swReg = reg;
+    reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+  }).catch(() => {});
+}
+
+async function buscarActualizacion(btn) {
+  const fin = (msg) => { btn.disabled = false; btn.textContent = '🔄 Buscar actualización'; toast(msg); };
+  btn.disabled = true; btn.textContent = 'Buscando…';
+  try { await swReg?.update(); } catch { /* sin conexión */ }
+  // Comparar la versión publicada con la que está funcionando
+  let publicada = null;
+  try { publicada = ((await (await fetch('app.js', { cache: 'no-store' })).text()).match(/const VERSION = '([^']+)'/) || [])[1]; } catch { /* sin conexión */ }
+  if (!publicada) return fin('Sin conexión: no se puede comprobar.');
+  if (publicada === VERSION) return fin(`Ya tienes la última versión (v${VERSION}).`);
+  // Versión nueva: borrar la copia guardada de la app (los datos y los vales sin enviar no se tocan) y recargar
+  if (window.caches) for (const k of await caches.keys()) await caches.delete(k);
+  location.reload();
+}
+
 // Arrancar cuando ya estén cargados todos los scripts (equipos.js, actividad.js), que start() usa
 document.addEventListener('DOMContentLoaded', async function init() {
   $('#proj-name').textContent = CFG.PROYECTO || '';
   if (DEMO) $('#demo-banner').hidden = false;
   setConn('mid');
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  registrarSW();
   API.onRecovery(() => renderNuevaClave({ desdeEnlace: true }));
   try {
     S.user = await API.user();
