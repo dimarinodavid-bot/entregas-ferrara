@@ -1,6 +1,6 @@
 // Service worker: deja la app abrible sin conexión (los datos necesitan red).
 // Sube el número de versión al publicar cambios para forzar la actualización.
-const CACHE = 'entregas-v3.4';
+const CACHE = 'entregas-v3.5';
 const PROPIOS = [
   './', './index.html', './app.js', './equipos.js', './actividad.js', './styles.css', './config.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png',

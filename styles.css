@@ -252,6 +252,18 @@ body.has-vale .toast { bottom: calc(var(--tabs-h) + var(--safe-b) + 76px); }
 .act-grid b { font-size: 17px; }
 .act-grid span { font-size: 11px; color: var(--muted); line-height: 1.2; }
 
+/* v3.5: búsqueda de vales, material en la lista y edición */
+.val-filtros { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.val-filtros .toggle { margin: 0; }
+.val-filtros input[type="date"] { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); font-size: 14px; margin-left: 4px; }
+.vl { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.vl-l { font-size: 13px; padding: 5px 8px; border-radius: 8px; background: var(--bg); line-height: 1.35; }
+.vl-l .muted { font-size: 12px; word-break: break-word; }
+.vl-l.hit { outline: 2px solid var(--brand-2); background: var(--brand-soft); }
+.vl-l.anul { text-decoration: line-through; opacity: .6; }
+.e-cant { width: 90px; padding: 9px 8px; text-align: right; font-weight: 700; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 16px; }
+.e-obs { width: 100%; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 14px; }
+
 /* Vale imprimible */
 #print-area { display: none; }
 @media print {

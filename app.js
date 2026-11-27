@@ -4,7 +4,7 @@
 
 const CFG = window.APP_CONFIG || {};
 const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
-const VERSION = '3.4';
+const VERSION = '3.5';
 // Enlace del correo de recuperación de contraseña (se lee antes de que Supabase limpie la URL)
 const URL_HASH = new URLSearchParams(location.hash.slice(1));
 const RECOVERY = URL_HASH.get('type') === 'recovery';
@@ -89,12 +89,16 @@ function supabaseBackend() {
     async tiposTracker() { return ok(await sb.from('tipos_tracker').select('*').order('orden')); },
     async reparto() { return ok(await sb.from('reparto').select('*')); },
     async guardarReparto(rows) { ok(await sb.from('reparto').upsert(rows)); },
-    async vales({ limit = 200, subId } = {}) {
-      let q = sb.from('vales').select('*, lineas:entregas(*)').order('creado', { ascending: false }).limit(limit);
-      if (subId) q = q.eq('subcontrata_id', subId);
-      return ok(await q);
+    // Todos los vales con sus líneas (para poder buscar y filtrar en el móvil)
+    async vales({ subId } = {}) {
+      return all(() => {
+        let q = sb.from('vales').select('*, lineas:entregas(*)').order('creado', { ascending: false });
+        return subId ? q.eq('subcontrata_id', subId) : q;
+      });
     },
     async vale(id) { return ok(await sb.from('vales').select('*, lineas:entregas(*)').eq('id', id).single()); },
+    async editarVale(p) { ok(await sb.rpc('editar_vale', { p })); },
+    async cambiosVale(id) { return ok(await sb.from('vales_cambios').select('*').eq('vale_id', id).order('creado', { ascending: false })); },
     async porAprobar() {
       return ok(await sb.from('entregas').select('*').eq('requiere_aprobacion', true).is('aprobado_fecha', null).eq('anulada', false).order('id'));
     },
@@ -168,11 +172,33 @@ function demoBackend() {
       }
       save(db, 'reparto');
     },
-    async vales({ limit = 200, subId } = {}) {
+    async vales({ subId } = {}) {
       const db = load();
-      return db.vales.filter((v) => visible(v) && (!subId || v.subcontrata_id === subId)).sort((a, b) => b.numero - a.numero).slice(0, limit).map((v) => conLineas(db, v));
+      return db.vales.filter((v) => visible(v) && (!subId || v.subcontrata_id === subId)).sort((a, b) => b.numero - a.numero).map((v) => conLineas(db, v));
     },
     async vale(id) { const db = load(); const v = db.vales.find((x) => x.id === id); return v && conLineas(db, v); },
+    async editarVale(p) {
+      red(); exigir(['admin', 'almacen'], 'Tu usuario no puede editar vales');
+      const db = load(); const v = db.vales.find((x) => x.id === p.id);
+      if (!v) throw new Error('El vale no existe');
+      if (v.anulado) throw new Error('No se puede editar un vale anulado');
+      if (!String(p.motivo || '').trim()) throw new Error('Indica el motivo del cambio');
+      const foto = () => ({ fecha: v.fecha, subcontrata_id: v.subcontrata_id, entregado_por: v.entregado_por, receptor: v.receptor, observaciones: v.observaciones,
+        lineas: db.ents.filter((e) => e.vale_id === v.id && !e.anulada).map(({ id, codigo, tipo, cantidad, observaciones }) => ({ id, codigo, tipo, cantidad, observaciones })) });
+      const antes = foto();
+      Object.assign(v, { fecha: p.fecha || v.fecha, subcontrata_id: p.subcontrata_id || v.subcontrata_id, entregado_por: p.entregado_por || null,
+        receptor: p.receptor || null, observaciones: p.observaciones || null });
+      for (const l of p.lineas || []) {
+        if (!(Number(l.cantidad) > 0)) throw new Error('Las cantidades deben ser mayores que 0');
+        const e = db.ents.find((x) => x.id === l.id && x.vale_id === v.id && !x.anulada);
+        if (e) Object.assign(e, { tipo: l.tipo, cantidad: Number(l.cantidad), observaciones: l.observaciones || null });
+      }
+      for (const e of db.ents) if (e.vale_id === v.id) Object.assign(e, { subcontrata_id: v.subcontrata_id, receptor: v.receptor, entregado_por: v.entregado_por });
+      db.cambios = [...(db.cambios || []), { id: Date.now(), vale_id: v.id, creado: new Date().toISOString(), usuario: nombre(), usuario_email: me().email,
+        motivo: p.motivo.trim(), antes, despues: foto() }];
+      save(db);
+    },
+    async cambiosVale(id) { return (load().cambios || []).filter((c) => c.vale_id === id).sort((a, b) => b.creado.localeCompare(a.creado)); },
     async porAprobar() { return load().ents.filter((e) => e.requiere_aprobacion && !e.aprobado_fecha && !e.anulada); },
     async todosVales() { return load().vales.filter(visible); },
     async todasLineas() { return load().ents.filter(visible); },
@@ -264,12 +290,14 @@ const S = {
   q: '',
   resFiltro: 0, resQ: '', resPend: false,
   valFiltro: 0, vales: [], aprobar: [],
+  valQ: '', valClase: 'todos', valSpare: false, valDesde: '', valHasta: '', valMax: 100,
   conn: 'mid', offlineData: false,
   draft: LS.get('vale', null) || { sub: null, clase: 'entrega', lineas: [] },
 };
 
 const can = {
   registrar: () => ['admin', 'almacen'].includes(S.me?.rol),
+  editarVale: () => ['admin', 'almacen'].includes(S.me?.rol),
   anular: () => ['admin', 'almacen', 'jefe_obra'].includes(S.me?.rol),
   aprobar: () => ['admin', 'jefe_obra'].includes(S.me?.rol),
   admin: () => S.me?.rol === 'admin',
@@ -615,19 +643,66 @@ async function loadVales() {
   S.vales = await API.vales({ subId: fx || S.valFiltro || undefined });
   S.aprobar = can.aprobar() ? await API.porAprobar() : [];
 }
+const CLASE_OPTS = { todos: 'Todos', entrega: 'Entregas', devolucion: 'Devoluciones' };
+const claseChips = () => `<div class="chips">${Object.entries(CLASE_OPTS).map(([k, t]) => `<button class="chip ${S.valClase === k ? 'on' : ''}" data-vclase="${k}">${t}</button>`).join('')}</div>`;
+
 async function renderVales() {
   const fx = fixedSub();
   view().innerHTML = `
     <div id="val-top"></div>
-    ${fx ? '' : `<div id="val-subs">${subChips(S.valFiltro, { all: true })}</div>`}
+    <input id="val-q" class="search" type="search" placeholder="Buscar nº de vale, código, material o persona…" value="${esc(S.valQ)}" autocomplete="off">
+    ${fx ? '' : `<div id="val-subs" class="chips-scroll" style="margin-top:10px">${subChips(S.valFiltro, { all: true })}</div>`}
+    <div id="val-clase" class="chips-scroll" style="margin-top:6px">${claseChips()}</div>
+    <div class="val-filtros">
+      <label class="toggle"><input type="checkbox" id="val-spare" ${S.valSpare ? 'checked' : ''}> Solo con spare</label>
+      <label>Desde <input type="date" id="val-desde" value="${esc(S.valDesde)}"></label>
+      <label>Hasta <input type="date" id="val-hasta" value="${esc(S.valHasta)}"></label>
+    </div>
+    <div id="val-sum"></div>
     <div id="val-list" class="list"><div class="spin">Cargando…</div></div>`;
+  const filtrar = () => { S.valMax = 100; renderValesList(); };
+  $('#val-q').oninput = (e) => { S.valQ = e.target.value; filtrar(); };
+  $('#val-spare').onchange = (e) => { S.valSpare = e.target.checked; filtrar(); };
+  $('#val-desde').onchange = (e) => { S.valDesde = e.target.value; filtrar(); };
+  $('#val-hasta').onchange = (e) => { S.valHasta = e.target.value; filtrar(); };
+  $('#val-clase').onclick = (e) => {
+    const b = e.target.closest('[data-vclase]'); if (!b) return;
+    S.valClase = b.dataset.vclase; $('#val-clase').innerHTML = claseChips(); filtrar();
+  };
   if (!fx) $('#val-subs').onclick = async (e) => {
     const b = e.target.closest('[data-sub]'); if (!b) return;
     S.valFiltro = Number(b.dataset.sub); $('#val-subs').innerHTML = subChips(S.valFiltro, { all: true });
-    await loadVales(); renderValesList();
+    await loadVales(); filtrar();
   };
   try { await loadVales(); } catch (e) { S.vales = []; toast('Sin conexión: no se pueden cargar los vales.'); }
   renderValesList();
+}
+
+// Texto buscable de una línea (código + descripción, también con "_" como espacios)
+function textoLinea(l) {
+  const d = S.matMap.get(l.codigo)?.descripcion || '';
+  return norm(`${l.codigo} ${d} ${d.replace(/_/g, ' ')}`);
+}
+// Vales que pasan los filtros, con las líneas que coinciden con la búsqueda
+function filtrarVales() {
+  const toks = norm(S.valQ).split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const v of S.vales) {
+    if (S.valClase !== 'todos' && v.clase !== S.valClase) continue;
+    if (S.valDesde && v.fecha < S.valDesde) continue;
+    if (S.valHasta && v.fecha > S.valHasta) continue;
+    const lineas = v.lineas || [];
+    if (S.valSpare && !lineas.some((l) => l.tipo === 'spare' && !l.anulada)) continue;
+    let hits = [];
+    if (toks.length) {
+      // Cada palabra puede estar en los datos del vale (nº, personas, subcontrata) o en el material de la línea
+      const cab = norm([valeNum(v), v.entregado_por, v.receptor, v.observaciones, subName(v.subcontrata_id)].join(' '));
+      hits = lineas.filter((l) => { const tl = textoLinea(l); return toks.every((t) => cab.includes(t) || tl.includes(t)); });
+      if (!hits.length) continue;
+    }
+    out.push({ v, hits });
+  }
+  return out;
 }
 function lineaTxt(l) {
   const m = S.matMap.get(l.codigo);
@@ -659,16 +734,51 @@ function renderValesList() {
       </div>`).join('') + `</div>`;
   }
   top.innerHTML = html;
-  if (!S.vales.length) { box.innerHTML = `<div class="empty">No hay vales registrados.</div>`; return; }
-  box.innerHTML = S.vales.map((v) => {
-    const pend = (v.lineas || []).filter((l) => l.requiere_aprobacion && !l.aprobado_fecha && !l.anulada).length;
+  if (!S.vales.length) { box.innerHTML = `<div class="empty">No hay vales registrados.</div>`; $('#val-sum').innerHTML = ''; return; }
+
+  const res = filtrarVales();
+  // Resumen: cuánto material suman las líneas que coinciden con la búsqueda (entregas − devoluciones)
+  const hits = res.filter((r) => !r.v.anulado).flatMap((r) => r.hits.filter((l) => !l.anulada).map((l) => ({ l, signo: r.v.clase === 'devolucion' ? -1 : 1 })));
+  const codigos = [...new Set(hits.map((h) => h.l.codigo))];
+  const suma = (t) => round3(sum(hits.filter((h) => h.l.tipo === t).map((h) => h.signo * Number(h.l.cantidad))));
+  const ud = codigos.length === 1 ? esc(S.matMap.get(codigos[0])?.unidad || '') : '';
+  const hayFiltro = S.valQ.trim() || S.valClase !== 'todos' || S.valSpare || S.valDesde || S.valHasta;
+  $('#val-sum').innerHTML = `
+    <div class="row small muted" style="margin-top:8px">
+      <span class="grow">${res.length} de ${S.vales.length} vales</span>
+      ${hayFiltro ? '<button class="btn sm ghost" id="val-limpiar">Quitar filtros</button>' : ''}
+    </div>
+    ${hits.length ? `<div class="card small" style="margin-top:6px">
+      <b>${hits.length} línea${hits.length > 1 ? 's' : ''}</b> de ${codigos.length === 1 ? `<span class="mono">${esc(codigos[0])}</span>` : `${codigos.length} códigos`}
+      · Proyecto <b>${fmt(suma('proyecto'))}</b> ${ud} · Spare <b>${fmt(suma('spare'))}</b> ${ud}
+      <div class="muted" style="font-size:11px">Neto (entregas − devoluciones), sin anulados${codigos.length > 1 ? ', sumando unidades de códigos distintos' : ''}.</div>
+    </div>` : ''}`;
+  if ($('#val-limpiar')) $('#val-limpiar').onclick = () => {
+    Object.assign(S, { valQ: '', valClase: 'todos', valSpare: false, valDesde: '', valHasta: '' });
+    renderVales();
+  };
+
+  if (!res.length) { box.innerHTML = `<div class="empty">Ningún vale con estos filtros.</div>`; return; }
+  box.innerHTML = res.slice(0, S.valMax).map(({ v, hits: h }) => {
+    const lineas = v.lineas || [];
+    const pend = lineas.filter((l) => l.requiere_aprobacion && !l.aprobado_fecha && !l.anulada).length;
+    // Primero las líneas que coinciden con la búsqueda
+    const orden = [...h, ...lineas.filter((l) => !h.includes(l)).sort((a, b) => a.id - b.id)];
+    const mostrar = orden.slice(0, 4);
     return `<button class="item ${v.anulado ? 'anul' : ''}" data-vale="${v.id}">
       <div class="row"><span class="code grow">${esc(valeNum(v))}</span>
         ${v.clase === 'devolucion' ? '<span class="pill d">Devolución</span>' : ''}${v.anulado ? '<span class="pill x">Anulado</span>' : ''}${pend ? `<span class="pill w">${pend} por aprobar</span>` : ''}</div>
-      <div class="meta"><span>${fday(v.fecha)}</span><b>${esc(subName(v.subcontrata_id))}</b><span>${(v.lineas || []).length} líneas</span></div>
+      <div class="meta"><span>${fday(v.fecha)}</span><b>${esc(subName(v.subcontrata_id))}</b><span>${lineas.length} línea${lineas.length === 1 ? '' : 's'}</span></div>
+      <div class="vl">${mostrar.map((l) => {
+        const m = S.matMap.get(l.codigo);
+        return `<div class="vl-l ${l.anulada ? 'anul' : ''} ${h.includes(l) ? 'hit' : ''}">
+          <b>${fmt(l.cantidad)} ${esc(m?.unidad || '')}</b> <span class="pill ${l.tipo === 'spare' ? 's' : 'p'}">${l.tipo === 'spare' ? 'Spare' : 'Proyecto'}</span>
+          <span class="mono">${esc(l.codigo)}</span><div class="muted">${esc(m?.descripcion || '')}</div></div>`;
+      }).join('')}${orden.length > 4 ? `<div class="muted small">+ ${orden.length - 4} línea${orden.length - 4 > 1 ? 's' : ''} más</div>` : ''}</div>
       <div class="desc">Entrega: ${esc(v.entregado_por || '—')} · Recibe: ${esc(v.receptor || '—')}</div>
     </button>`;
-  }).join('') + (S.vales.length >= 200 ? `<div class="empty">Se muestran los 200 últimos. El reporte Excel incluye todos.</div>` : '');
+  }).join('') + (res.length > S.valMax ? `<button class="btn ghost block" id="val-mas">Mostrar más (${res.length - S.valMax} restantes)</button>` : '');
+  if ($('#val-mas')) $('#val-mas').onclick = () => { S.valMax += 100; renderValesList(); };
 }
 
 /* --- Más --- */
@@ -1016,10 +1126,36 @@ function avisarEnviados(sent) { if (sent?.length) toast(`${sent.length} vale(s) 
 
 /* --- Vale registrado --- */
 async function abrirVale(id) {
-  try { const v = await API.vale(id); if (v) openSheet({ kind: 'vale', id, data: v }); }
-  catch (e) { toast('Error: ' + e.message); }
+  try {
+    const v = await API.vale(id); if (!v) return;
+    const cambios = await API.cambiosVale(id).catch(() => []); // sin la tabla (esquema antiguo) no hay historial
+    openSheet({ kind: 'vale', id, data: v, cambios });
+  } catch (e) { toast('Error: ' + e.message); }
 }
+
+// Qué cambió entre dos fotos del vale (historial de ediciones)
+function difVale(a, d) {
+  const out = [];
+  const campo = (k, t, f = (x) => x || '—') => { if (String(a?.[k] ?? '') !== String(d?.[k] ?? '')) out.push(`${t}: ${f(a?.[k])} → ${f(d?.[k])}`); };
+  campo('subcontrata_id', 'Subcontrata', (x) => subName(Number(x)));
+  campo('fecha', 'Fecha', (x) => fday(x));
+  campo('entregado_por', 'Entrega');
+  campo('receptor', 'Recibe');
+  campo('observaciones', 'Observaciones');
+  const tipo = (t) => (t === 'spare' ? 'Spare' : 'Proyecto');
+  for (const ld of d?.lineas || []) {
+    const la = (a?.lineas || []).find((x) => x.id === ld.id); if (!la) continue;
+    const c = [];
+    if (la.tipo !== ld.tipo) c.push(`${tipo(la.tipo)} → ${tipo(ld.tipo)}`);
+    if (Number(la.cantidad) !== Number(ld.cantidad)) c.push(`cantidad ${fmt(la.cantidad)} → ${fmt(ld.cantidad)}`);
+    if ((la.observaciones || '') !== (ld.observaciones || '')) c.push('observaciones');
+    if (c.length) out.push(`${ld.codigo}: ${c.join(', ')}`);
+  }
+  return out;
+}
+
 function renderValeSheet() {
+  if (sheet.edit) return renderValeEdit();
   const v = sheet.data;
   const pendientes = (l) => l.requiere_aprobacion && !l.aprobado_fecha && !l.anulada;
   $('#sheet').innerHTML = sheetHead(valeNum(v), `${v.clase === 'devolucion' ? 'Devolución' : 'Entrega'} · ${subName(v.subcontrata_id)}`) + `
@@ -1043,15 +1179,122 @@ function renderValeSheet() {
           ${can.aprobar() && pendientes(l) ? `<button class="btn sm" data-aprobar="${l.id}">Aprobar</button>` : ''}
           ${can.anular() ? `<button class="btn sm ghost" data-lanular="${l.id}">Anular línea</button>` : ''}</div>` : ''}
       </div>`).join('')}</div>
+    ${sheet.cambios?.length ? `<h2>Cambios (${sheet.cambios.length})</h2><div class="list">${sheet.cambios.map((c) => `
+      <div class="mov">
+        <div class="top-line"><span>${esc(fdate(c.creado))}</span><b>${esc(c.usuario || c.usuario_email || '')}</b></div>
+        <div class="small"><b>Motivo:</b> ${esc(c.motivo)}</div>
+        ${difVale(c.antes, c.despues).map((t) => `<div class="small">• ${esc(t)}</div>`).join('') || '<div class="small muted">Sin cambios de datos</div>'}
+      </div>`).join('')}</div>` : ''}
     <button class="btn block" id="v-print" style="margin-top:14px">🖨 Imprimir / guardar PDF</button>
+    ${can.editarVale() && !v.anulado ? `<button class="btn ghost block" id="v-editar" style="margin-top:8px">✎ Editar vale</button>` : ''}
     ${can.anular() && !v.anulado ? `<button class="btn ghost block" id="v-anular" style="margin-top:8px">Anular vale completo</button>` : ''}`;
   $('#v-print').onclick = () => imprimirVale(v);
+  if ($('#v-editar')) $('#v-editar').onclick = () => {
+    sheet.form = true; // no repintar por cambios en tiempo real mientras se edita
+    sheet.edit = {
+      sub: v.subcontrata_id, fecha: v.fecha, entrega: v.entregado_por || '', recibe: v.receptor || '', obs: v.observaciones || '', motivo: '',
+      lineas: (v.lineas || []).filter((l) => !l.anulada).sort((a, b) => a.id - b.id)
+        .map((l) => ({ id: l.id, codigo: l.codigo, tipo: l.tipo, cantidad: String(l.cantidad), obs: l.observaciones || '' })),
+    };
+    renderSheet();
+  };
   if ($('#v-anular')) $('#v-anular').onclick = async () => {
     const motivo = prompt('Motivo de la anulación del vale:'); if (motivo == null) return;
     if (!motivo.trim()) return toast('Hay que indicar un motivo.');
     try { await API.anularVale(v.id, motivo.trim()); await refrescarTrasCambio(v.id); toast('Vale anulado'); }
     catch (e) { toast('Error: ' + e.message); }
   };
+}
+
+/* --- Editar un vale registrado --- */
+// Avisos (no bloquean): material que quedaría por encima de lo previsto tras el cambio
+function avisosEdicion(v, e) {
+  if (v.clase !== 'entrega') return [];
+  const delta = new Map();
+  const add = (c, t, n) => { const d = delta.get(c) || { proyecto: 0, spare: 0 }; d[t] = round3(d[t] + n); delta.set(c, d); };
+  for (const l of (v.lineas || []).filter((x) => !x.anulada)) add(l.codigo, l.tipo, -Number(l.cantidad));
+  for (const l of e.lineas) add(l.codigo, l.tipo, parseNum(l.cantidad));
+  const out = [];
+  for (const [c, d] of delta) {
+    const t = matTotals(c);
+    if (d.proyecto > 0 && t.pAll + d.proyecto > t.pTot) out.push(`${c}: el proyecto entregado quedaría en ${fmt(t.pAll + d.proyecto)} de ${fmt(t.pTot)}.`);
+    if (d.spare > 0 && t.sAll + d.spare > t.sTot) out.push(`${c}: el spare entregado quedaría en ${fmt(t.sAll + d.spare)} de ${fmt(t.sTot)}.`);
+  }
+  return out;
+}
+
+function renderValeEdit() {
+  const v = sheet.data, e = sheet.edit, dev = v.clase === 'devolucion';
+  const avisos = avisosEdicion(v, e);
+  $('#sheet').innerHTML = sheetHead('Editar ' + valeNum(v), dev ? 'Devolución' : 'Entrega') + `
+    <div class="field"><label>Subcontrata</label><div class="chips">${S.subs.map((s) =>
+      `<button type="button" class="chip ${e.sub === s.id ? 'on' : ''}" data-esub="${s.id}">${esc(s.nombre)}</button>`).join('')}</div></div>
+    <div class="field"><label>Fecha</label><input type="date" data-ek="fecha" value="${esc(e.fecha)}"></div>
+    <div class="field"><label>${dev ? 'Devuelve' : 'Entrega'}</label><input data-ek="entrega" value="${esc(e.entrega)}"></div>
+    <div class="field"><label>Recibe</label><input data-ek="recibe" value="${esc(e.recibe)}"></div>
+    <div class="field"><label>Observaciones del vale</label><input data-ek="obs" value="${esc(e.obs)}"></div>
+    <h2>Material</h2>
+    <div class="list">${e.lineas.map((l, i) => {
+      const m = S.matMap.get(l.codigo);
+      return `<div class="mov">
+        <div><span class="mono"><b>${esc(l.codigo)}</b></span> <span class="muted small">${esc(m?.descripcion || '')}</span></div>
+        <div class="row" style="margin-top:6px">
+          <div class="seg grow"><button type="button" class="p ${l.tipo === 'proyecto' ? 'on' : ''}" data-etipo="${i}:proyecto">Proyecto</button><button type="button" class="s ${l.tipo === 'spare' ? 'on' : ''}" data-etipo="${i}:spare">Spare</button></div>
+          <input class="e-cant" inputmode="decimal" data-ecant="${i}" value="${esc(l.cantidad)}" aria-label="Cantidad"><span class="small">${esc(m?.unidad || '')}</span>
+        </div>
+        <input class="e-obs" data-eobs="${i}" value="${esc(l.obs)}" placeholder="Observaciones de la línea">
+      </div>`;
+    }).join('')}</div>
+    <p class="muted small">Para quitar una línea, usa “Anular línea” en el vale.</p>
+    ${avisos.length ? `<div class="alert">${avisos.map(esc).join('<br>')}</div>` : ''}
+    <div class="field"><label>Motivo del cambio *</label><textarea data-ek="motivo" rows="2" placeholder="Ej. registrado como spare por error, era de proyecto">${esc(e.motivo)}</textarea></div>
+    <div id="e-err"></div>
+    <button class="btn block" id="e-ok" style="margin-top:14px">Guardar cambios</button>
+    <button class="btn ghost block" id="e-cancel" style="margin-top:8px">Cancelar</button>`;
+  const sh = $('#sheet');
+  sh.oninput = (ev) => {
+    const t = ev.target;
+    if (t.dataset.ek) e[t.dataset.ek] = t.value;
+    if (t.dataset.ecant) e.lineas[Number(t.dataset.ecant)].cantidad = t.value;
+    if (t.dataset.eobs) e.lineas[Number(t.dataset.eobs)].obs = t.value;
+  };
+  // Al salir de la cantidad se recalculan los avisos
+  sh.onchange = (ev) => { if (ev.target.dataset.ecant) renderSheet(); };
+  sh.onclick = (ev) => {
+    const s = ev.target.closest('[data-esub]'); if (s) { e.sub = Number(s.dataset.esub); return renderSheet(); }
+    const t = ev.target.closest('[data-etipo]');
+    if (t) { const [i, tipo] = t.dataset.etipo.split(':'); e.lineas[Number(i)].tipo = tipo; return renderSheet(); }
+  };
+  $('#e-cancel').onclick = () => { sheet.edit = null; sheet.form = false; sh.oninput = sh.onchange = sh.onclick = null; renderSheet(); };
+  $('#e-ok').onclick = guardarEdicionVale;
+}
+
+async function guardarEdicionVale() {
+  const v = sheet.data, e = sheet.edit, btn = $('#e-ok');
+  const err = (m) => { $('#e-err').innerHTML = `<div class="alert bad">${esc(m)}</div>`; };
+  if (!e.fecha) return err('Indica la fecha.');
+  if (e.lineas.some((l) => !(parseNum(l.cantidad) > 0))) return err('Las cantidades deben ser mayores que 0.');
+  const p = {
+    id: v.id, fecha: e.fecha, subcontrata_id: e.sub, entregado_por: e.entrega.trim(), receptor: e.recibe.trim(), observaciones: e.obs.trim(), motivo: e.motivo.trim(),
+    lineas: e.lineas.map((l) => ({ id: l.id, tipo: l.tipo, cantidad: round3(parseNum(l.cantidad)), observaciones: l.obs.trim() })),
+  };
+  if (!difVale(
+    { fecha: v.fecha, subcontrata_id: v.subcontrata_id, entregado_por: v.entregado_por, receptor: v.receptor, observaciones: v.observaciones, lineas: v.lineas },
+    { ...p, lineas: p.lineas.map((l) => ({ ...l, codigo: e.lineas.find((x) => x.id === l.id).codigo })) },
+  ).length) return err('No has cambiado nada.');
+  if (!e.motivo.trim()) return err('Escribe el motivo del cambio: queda en el historial del vale.');
+  btn.disabled = true; btn.textContent = 'Guardando…';
+  try {
+    await API.editarVale(p);
+  } catch (er) {
+    btn.disabled = false; btn.textContent = 'Guardar cambios';
+    return err(isNetErr(er) ? 'Sin conexión: para editar un vale hace falta cobertura.' : er.message);
+  }
+  const sh = $('#sheet'); sh.oninput = sh.onchange = sh.onclick = null;
+  sheet.edit = null; sheet.form = false;
+  sheet.cambios = await API.cambiosVale(v.id).catch(() => []);
+  await refrescarTrasCambio(v.id);
+  toast('Vale modificado');
 }
 
 async function refrescarTrasCambio(valeId) {
