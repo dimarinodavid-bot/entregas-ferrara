@@ -275,8 +275,10 @@ const CAT_OPTS = () => ({ todos: 'Todos', ...Object.fromEntries(Object.entries(C
 const EST_OPTS = { todos: 'Cualquier estado', disponible: 'Disponibles', entregado: 'Entregados', incidencia: 'Con incidencias', baja: 'De baja' };
 
 async function renderEquipos() {
+  if (S.inv === 'consumibles') return renderConsumibles(); // pestaña Inventario → Consumibles (consumibles.js)
   view().innerHTML = `
-    <div id="eq-cards"></div>
+    ${invSeg()}
+    <div id="eq-cards" style="margin-top:12px"></div>
     ${canEq.gestionar() ? '<button class="btn block" id="eq-nuevo" style="margin-top:10px">＋ Nuevo equipo</button>' : ''}
     <div id="eq-cat" class="chips-scroll" style="margin-top:12px">${eqChips(EQ.cat, CAT_OPTS(), 'data-cat')}</div>
     <div id="eq-est" class="chips-scroll" style="margin-top:6px">${eqChips(EQ.est, EST_OPTS, 'data-est')}</div>

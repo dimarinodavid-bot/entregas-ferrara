@@ -4,7 +4,7 @@
 
 const CFG = window.APP_CONFIG || {};
 const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
-const VERSION = '3.5';
+const VERSION = '3.6';
 // Enlace del correo de recuperación de contraseña (se lee antes de que Supabase limpie la URL)
 const URL_HASH = new URLSearchParams(location.hash.slice(1));
 const RECOVERY = URL_HASH.get('type') === 'recovery';
@@ -99,6 +99,14 @@ function supabaseBackend() {
     async vale(id) { return ok(await sb.from('vales').select('*, lineas:entregas(*)').eq('id', id).single()); },
     async editarVale(p) { ok(await sb.rpc('editar_vale', { p })); },
     async cambiosVale(id) { return ok(await sb.from('vales_cambios').select('*').eq('vale_id', id).order('creado', { ascending: false })); },
+    // Consumibles (v3.6)
+    async movimientosStock() { return all(() => sb.from('movimientos_stock').select('*').order('fecha', { ascending: false }).order('id', { ascending: false })); },
+    async guardarConsumible(p) { ok(await sb.rpc('guardar_consumible', { p })); },
+    async registrarMovStock(p) { ok(await sb.rpc('registrar_movimiento_stock', { p })); },
+    async anularMovStock(id, motivo) { ok(await sb.rpc('anular_movimiento_stock', { p_id: id, p_motivo: motivo })); },
+    async lineasCodigo(codigo) {
+      return ok(await sb.from('entregas').select('*, vale:vales(numero, clase, fecha, anulado)').eq('codigo', codigo).order('id', { ascending: false }).limit(300));
+    },
     async porAprobar() {
       return ok(await sb.from('entregas').select('*').eq('requiere_aprobacion', true).is('aprobado_fecha', null).eq('anulada', false).order('id'));
     },
@@ -115,7 +123,7 @@ function supabaseBackend() {
     },
     subscribe(onChange, onStatus) {
       let ch = sb.channel('cambios');
-      for (const t of ['entregas', 'vales', 'materiales', 'reparto', 'equipos', 'prestamos', 'incidencias']) ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => onChange(t));
+      for (const t of ['entregas', 'vales', 'materiales', 'reparto', 'equipos', 'prestamos', 'incidencias', 'movimientos_stock']) ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => onChange(t));
       ch.subscribe((status) => onStatus(status === 'SUBSCRIBED' ? 'ok' : status === 'CHANNEL_ERROR' || status === 'CLOSED' ? 'off' : 'mid'));
     },
   };
@@ -247,11 +255,12 @@ function demoBackend() {
       for (const it of items) {
         seen.add(it.codigo);
         const o = old.get(it.codigo);
+        if (o?.consumible) continue; // los consumibles no los toca el BOM
         if (!o) nuevos++;
         else if (['descripcion', 'unidad', 'cant_proyecto', 'spare_cliente', 'spare_axial'].some((k) => o[k] !== it[k]) || !o.activo) modificados++;
         old.set(it.codigo, { ...it, revision, activo: true });
       }
-      for (const [c, m] of old) if (!seen.has(c) && m.activo) { m.activo = false; desactivados++; }
+      for (const [c, m] of old) if (!seen.has(c) && m.activo && !m.consumible) { m.activo = false; desactivados++; }
       db.mats = [...old.values()].sort((a, b) => a.codigo.localeCompare(b.codigo));
       for (const t of tipos || []) { const i = db.tipos.findIndex((x) => x.nombre === t.nombre); if (i >= 0) db.tipos[i] = t; else db.tipos.push(t); }
       db.tipos.sort((a, b) => a.orden - b.orden);
@@ -259,6 +268,48 @@ function demoBackend() {
       db.ajustes.bom_fecha = new Date().toLocaleString('es-ES');
       save(db, 'materiales');
       return { nuevos, modificados, desactivados };
+    },
+    // Consumibles (v3.6)
+    async movimientosStock() { red(); return (load().movStock || []).slice().sort((a, b) => b.fecha.localeCompare(a.fecha) || b.id - a.id); },
+    async guardarConsumible(p) {
+      red(); exigir(['admin', 'almacen'], 'Tu usuario no puede gestionar consumibles');
+      const db = load(); const cod = String(p.codigo || '').trim().toUpperCase();
+      if (!cod || !String(p.descripcion || '').trim()) throw new Error('Indica el código y la descripción');
+      const i = db.mats.findIndex((m) => m.codigo === cod);
+      if (i >= 0 && !db.mats[i].consumible) throw new Error(`El código ${cod} ya es un material del BOM`);
+      const datos = { descripcion: p.descripcion.trim(), unidad: (p.unidad || '').trim() || 'ud', stock_minimo: p.stock_minimo === '' || p.stock_minimo == null ? null : Number(p.stock_minimo), activo: p.activo ?? true };
+      if (i >= 0) Object.assign(db.mats[i], datos);
+      else {
+        db.mats.push({ codigo: cod, cant_proyecto: 0, spare_cliente: 0, spare_axial: 0, por_tracker: {}, consumible: true, revision: 'consumible', ...datos });
+        db.mats.sort((a, b) => a.codigo.localeCompare(b.codigo));
+        if (Number(p.stock_inicial) > 0) {
+          db.movStock = [...(db.movStock || []), { id: db.nextId++, creado: new Date().toISOString(), fecha: today(), codigo: cod, tipo: 'entrada',
+            cantidad: Number(p.stock_inicial), observaciones: 'Inventario inicial', usuario: nombre(), anulada: false }];
+        }
+      }
+      save(db, 'materiales');
+    },
+    async registrarMovStock(p) {
+      red(); exigir(['admin', 'almacen'], 'Tu usuario no puede registrar stock');
+      const db = load(); const cant = Number(p.cantidad);
+      if (!db.mats.some((m) => m.codigo === p.codigo && m.consumible)) throw new Error('Ese código no es un consumible');
+      if (p.tipo === 'entrada' && !(cant > 0)) throw new Error('La cantidad de la entrada debe ser mayor que 0');
+      if (p.tipo === 'ajuste' && !cant) throw new Error('El ajuste no cambia el stock');
+      if (p.tipo === 'ajuste' && !String(p.observaciones || '').trim()) throw new Error('Indica el motivo del ajuste');
+      db.movStock = [...(db.movStock || []), { id: db.nextId++, creado: new Date().toISOString(), fecha: p.fecha || today(), codigo: p.codigo, tipo: p.tipo, cantidad: cant,
+        proveedor: p.proveedor || null, albaran: p.albaran || null, observaciones: p.observaciones || null, usuario: nombre(), anulada: false }];
+      save(db, 'movimientos_stock');
+    },
+    async anularMovStock(id, motivo) {
+      red(); exigir(['admin', 'almacen'], 'Tu usuario no puede anular movimientos de stock');
+      const db = load(); const m = (db.movStock || []).find((x) => x.id === id);
+      if (m && !m.anulada) Object.assign(m, { anulada: true, anulada_por: nombre(), anulada_motivo: motivo, anulada_fecha: new Date().toISOString() });
+      save(db, 'movimientos_stock');
+    },
+    async lineasCodigo(codigo) {
+      const db = load();
+      return db.ents.filter((e) => e.codigo === codigo && visible(e)).sort((a, b) => b.id - a.id)
+        .map((e) => { const v = db.vales.find((x) => x.id === e.vale_id); return { ...e, vale: v && { numero: v.numero, clase: v.clase, fecha: v.fecha, anulado: v.anulado } }; });
     },
     async usuarios() { return load().usuarios.map((u) => (u.email === 'demo@local' ? { ...u, ...me() } : u)); },
     async guardarUsuario(u) {
@@ -291,6 +342,7 @@ const S = {
   resFiltro: 0, resQ: '', resPend: false,
   valFiltro: 0, vales: [], aprobar: [],
   valQ: '', valClase: 'todos', valSpare: false, valDesde: '', valHasta: '', valMax: 100,
+  movStock: [], inv: LS.get('inv', 'equipos'), consQ: '',
   conn: 'mid', offlineData: false,
   draft: LS.get('vale', null) || { sub: null, clase: 'entrega', lineas: [] },
 };
@@ -341,13 +393,34 @@ function matTotals(codigo, subId) {
 function cupo(codigo, subId) {
   const rep = S.reparto.get(subId); if (!rep || !S.tipos.length) return null;
   if (!Object.values(rep).some((n) => n > 0)) return null;
-  const m = S.matMap.get(codigo); if (!m) return null;
+  const m = S.matMap.get(codigo); if (!m || m.consumible) return null;
   const pt = m.por_tracker || {};
   const peso = (tipo) => (Object.keys(pt).length ? Number(pt[tipo]) || 0 : 1);
   const wTot = sum(S.tipos.map((t) => peso(t.nombre) * Number(t.total)));
   if (!wTot) return null;
   const wSub = sum(S.tipos.map((t) => peso(t.nombre) * (rep[t.nombre] || 0)));
   return Math.round((Number(m.cant_proyecto) * wSub) / wTot);
+}
+
+/* --- Consumibles: stock = entradas y ajustes − entregado neto en vales --- */
+const esConsumible = (codigo) => !!S.matMap.get(codigo)?.consumible;
+const tipoTxt = (l) => (esConsumible(l.codigo) ? 'Consumible' : l.tipo === 'spare' ? 'Spare' : 'Proyecto');
+const tipoPill = (l) => (esConsumible(l.codigo) ? '<span class="pill c">Consumible</span>'
+  : `<span class="pill ${l.tipo === 'spare' ? 's' : 'p'}">${l.tipo === 'spare' ? 'Spare' : 'Proyecto'}</span>`);
+function stockDe(codigo) {
+  const movs = S.movStock.filter((x) => x.codigo === codigo && !x.anulada);
+  const entradas = round3(sum(movs.filter((x) => x.tipo === 'entrada').map((x) => x.cantidad)));
+  const ajustes = round3(sum(movs.filter((x) => x.tipo === 'ajuste').map((x) => x.cantidad)));
+  const t = matTotals(codigo);
+  const entregado = round3(t.pAll + t.sAll);
+  const disp = round3(entradas + ajustes - entregado);
+  const min = S.matMap.get(codigo)?.stock_minimo;
+  const estado = disp <= 0 ? 'sin' : min != null && disp <= Number(min) ? 'bajo' : 'ok';
+  return { entradas, ajustes, entregado, disp, min, estado, r: t.r };
+}
+const stockPill = (s) => (s.estado === 'sin' ? '<span class="pill x">Sin stock</span>' : s.estado === 'bajo' ? '<span class="pill w">Stock bajo</span>' : '');
+async function loadMovStock() {
+  try { S.movStock = await API.movimientosStock(); } catch (e) { if (isNetErr(e)) throw e; S.movStock = []; } // sin la tabla (esquema antiguo): sin consumibles
 }
 
 /* --- Carga de datos y caché para trabajar sin cobertura --- */
@@ -368,19 +441,19 @@ async function loadReparto() {
 }
 async function loadAll() {
   S.me = (await API.perfil()) || null;
-  const [subs] = await Promise.all([API.subcontratas(), loadMats(), loadResumen(), loadReparto()]);
+  const [subs] = await Promise.all([API.subcontratas(), loadMats(), loadResumen(), loadReparto(), loadMovStock()]);
   S.subs = subs;
   saveCache();
 }
 function saveCache() {
   LS.set('cache', {
-    me: S.me, subs: S.subs, resRows: S.resRows, ajustes: S.ajustes, tipos: S.tipos,
+    me: S.me, subs: S.subs, resRows: S.resRows, ajustes: S.ajustes, tipos: S.tipos, movStock: S.movStock,
     reparto: [...S.reparto.entries()], mats: S.mats.map(({ _s, ...m }) => m), fecha: new Date().toISOString(),
   });
 }
 function loadCache() {
   const c = LS.get('cache', null); if (!c) return false;
-  Object.assign(S, { me: c.me, subs: c.subs, resRows: c.resRows, ajustes: c.ajustes, tipos: c.tipos || [], reparto: new Map(c.reparto || []) });
+  Object.assign(S, { me: c.me, subs: c.subs, resRows: c.resRows, ajustes: c.ajustes, tipos: c.tipos || [], movStock: c.movStock || [], reparto: new Map(c.reparto || []) });
   setMats(c.mats); buildRes();
   S.offlineData = c.fecha;
   return true;
@@ -395,6 +468,7 @@ function scheduleRefresh(what) {
         if (S.tab === 'equipos' || sheet?.kind === 'equipo') { await loadEquipos(); rerender(); }
         return;
       }
+      if (what === 'movimientos_stock') { await loadMovStock(); saveCache(); return rerender(); }
       if (what === 'materiales') await loadMats();
       if (what === 'reparto' || what === 'materiales') await loadReparto();
       await loadResumen();
@@ -473,7 +547,7 @@ function rerender() {
   if (S.tab === 'entregar') renderEntregarResults();
   else if (S.tab === 'resumen') renderResumenList();
   else if (S.tab === 'vales') renderValesList();
-  else if (S.tab === 'equipos') renderEquiposList();
+  else if (S.tab === 'equipos') (S.inv === 'consumibles' ? renderConsumiblesList() : renderEquiposList());
   else if (S.tab === 'mas') renderMas();
   renderValeBar(); renderColaBadge();
   // No repintar un formulario de equipo a medias (fotos, textos) ni mientras se envía
@@ -496,6 +570,14 @@ function cupoPill(codigo, subId) {
 }
 
 function matItem(m, subId) {
+  if (m.consumible) {
+    const s = stockDe(m.codigo);
+    return `<button class="item" data-open="${esc(m.codigo)}">
+      <div class="row"><span class="code grow">${esc(m.codigo)}</span><span class="pill c">Consumible</span>${stockPill(s)}</div>
+      <div class="desc">${esc(m.descripcion)}</div>
+      <div class="meta"><span>Stock: <b>${fmt(s.disp)}</b> ${esc(m.unidad || '')}</span>${subId ? `<span>${esc(subName(subId))} lleva <b>${fmt(matTotals(m.codigo, subId).pEnt)}</b></span>` : ''}</div>
+    </button>`;
+  }
   const t = matTotals(m.codigo);
   const pPct = t.pTot ? Math.min(100, (t.pAll / t.pTot) * 100) : 0;
   const c = subId ? cupo(m.codigo, subId) : null;
@@ -585,7 +667,9 @@ function renderResumen() {
 }
 function renderResumenList() {
   const cards = $('#res-cards'), box = $('#res-list'); if (!box) return;
-  const activos = S.mats.filter((m) => m.activo !== false);
+  // El resumen es del material del BOM; los consumibles se ven en Inventario → Consumibles
+  const bom = S.mats.filter((m) => !m.consumible);
+  const activos = bom.filter((m) => m.activo !== false);
   const fx = fixedSub();
   if (!fx) {
     let completas = 0, excedidas = 0, sinEmpezar = 0;
@@ -612,7 +696,7 @@ function renderResumenList() {
     return `<div class="card"><div class="lbl">${esc(s.nombre)}</div><div class="big">${lineas}</div><div class="lbl">códigos recibidos${sobre ? ` · <span style="color:var(--bad)">${sobre} sobre cupo</span>` : ''}</div></div>`;
   }).join('')}</div>`;
 
-  let list = S.resQ.trim() ? search(S.resQ, S.mats) : S.mats.slice();
+  let list = S.resQ.trim() ? search(S.resQ, bom) : bom.slice();
   if (S.resFiltro) list = list.filter((m) => { const t = matTotals(m.codigo, S.resFiltro); return t.pEnt + t.sEnt !== 0 || (fx && cupo(m.codigo, fx)); });
   if (S.resPend) list = list.filter((m) => (fx ? (cupo(m.codigo, fx) ?? 0) - matTotals(m.codigo, fx).pEnt > 0 : matTotals(m.codigo).pPend > 0));
   box.innerHTML = list.length
@@ -706,7 +790,7 @@ function filtrarVales() {
 }
 function lineaTxt(l) {
   const m = S.matMap.get(l.codigo);
-  return `<b>${fmt(l.cantidad)} ${esc(m?.unidad || '')}</b> <span class="pill ${l.tipo === 'spare' ? 's' : 'p'}">${l.tipo === 'spare' ? 'Spare' : 'Proyecto'}</span> <span class="mono">${esc(l.codigo)}</span>`;
+  return `<b>${fmt(l.cantidad)} ${esc(m?.unidad || '')}</b> ${tipoPill(l)} <span class="mono">${esc(l.codigo)}</span>`;
 }
 function renderValesList() {
   const top = $('#val-top'), box = $('#val-list'); if (!box) return;
@@ -772,7 +856,7 @@ function renderValesList() {
       <div class="vl">${mostrar.map((l) => {
         const m = S.matMap.get(l.codigo);
         return `<div class="vl-l ${l.anulada ? 'anul' : ''} ${h.includes(l) ? 'hit' : ''}">
-          <b>${fmt(l.cantidad)} ${esc(m?.unidad || '')}</b> <span class="pill ${l.tipo === 'spare' ? 's' : 'p'}">${l.tipo === 'spare' ? 'Spare' : 'Proyecto'}</span>
+          <b>${fmt(l.cantidad)} ${esc(m?.unidad || '')}</b> ${tipoPill(l)}
           <span class="mono">${esc(l.codigo)}</span><div class="muted">${esc(m?.descripcion || '')}</div></div>`;
       }).join('')}${orden.length > 4 ? `<div class="muted small">+ ${orden.length - 4} línea${orden.length - 4 > 1 ? 's' : ''} más</div>` : ''}</div>
       <div class="desc">Entrega: ${esc(v.entregado_por || '—')} · Recibe: ${esc(v.receptor || '—')}</div>
@@ -942,20 +1026,37 @@ function renderSheet() {
   else if (sheet.kind === 'vale') renderValeSheet();
   else if (sheet.kind === 'equipo') renderEquipoSheet();
   else if (sheet.kind === 'actividad') renderActividadSheet();
+  else if (sheet.kind === 'consumible') renderConsumibleSheet();
   if (focused && $('#' + focused, $('#sheet'))) $('#' + focused, $('#sheet')).focus();
 }
 const sheetHead = (title, sub) => `<div class="grab"></div><button class="close" data-close aria-label="Cerrar">×</button>
   <h3>${esc(title)}</h3>${sub ? `<div class="muted small" style="word-break:break-word;padding-right:24px">${esc(sub)}</div>` : ''}`;
 
 /* --- Ficha de material --- */
+// Ficha de un consumible: stock en lugar de proyecto/spare
+function infoConsumible(m) {
+  const s = stockDe(m.codigo), u = esc(m.unidad || '');
+  return `
+    <div class="card" style="margin-top:10px">
+      <div class="row"><b class="grow">Stock disponible</b>${stockPill(s)}</div>
+      <div class="big" style="font-size:26px;font-weight:700;color:${s.estado === 'sin' ? 'var(--bad)' : s.estado === 'bajo' ? 'var(--warn)' : 'inherit'}">${fmt(s.disp)} ${u}</div>
+      <div class="kv small" style="margin-top:6px"><span>Entradas</span><b>${fmt(s.entradas)}</b>${s.ajustes ? `<span>Ajustes</span><b>${fmt(s.ajustes)}</b>` : ''}
+        <span>Entregado</span><b>${fmt(s.entregado)}</b>${s.min != null ? `<span>Stock mínimo</span><b>${fmt(s.min)}</b>` : ''}</div>
+    </div>
+    <table class="mini"><thead><tr><th>Subcontrata</th><th>Entregado</th></tr></thead><tbody>
+      ${S.subs.filter((x) => !fixedSub() || x.id === fixedSub()).map((x) => `<tr><td>${esc(x.nombre)}</td><td>${fmt(round3((s.r.proyecto[x.id] || 0) + (s.r.spare[x.id] || 0)))}</td></tr>`).join('')}
+    </tbody></table>`;
+}
+
 function renderItemSheet() {
   const m = S.matMap.get(sheet.codigo); if (!m) return closeSheet();
+  if (m.consumible) form.tipo = 'proyecto'; // los consumibles no distinguen proyecto/spare
   const t = matTotals(m.codigo);
   const u = esc(m.unidad || '');
   const hayCupo = S.subs.some((s) => cupo(m.codigo, s.id) != null);
   const d = S.draft;
   const dev = d.clase === 'devolucion';
-  $('#sheet').innerHTML = sheetHead(m.codigo, m.descripcion) + `
+  $('#sheet').innerHTML = sheetHead(m.codigo, m.descripcion) + (m.consumible ? infoConsumible(m) : `
     ${m.activo === false ? '<div class="alert bad">Este código ya no está en la revisión actual del BOM.</div>' : ''}
     <div class="stat2">
       <div class="card p"><div class="t">Proyecto</div>
@@ -969,17 +1070,17 @@ function renderItemSheet() {
         const c = cupo(m.codigo, s.id); const p = t.r.proyecto[s.id] || 0;
         return `<tr><td>${esc(s.nombre)}</td><td style="color:${c != null && p > c ? 'var(--bad)' : 'inherit'}">${fmt(p)}</td>${hayCupo ? `<td>${c == null ? '—' : fmt(c)}</td>` : ''}<td>${fmt(t.r.spare[s.id] || 0)}</td></tr>`;
       }).join('')}
-    </tbody></table>
+    </tbody></table>`) + `
     ${can.registrar() ? `
     <h2>${dev ? 'Añadir a la devolución' : 'Añadir al vale'}</h2>
     <div class="field"><label>Subcontrata</label><div id="f-subs">${subChips(d.sub, { attr: 'data-fsub', disabled: d.lineas.length > 0 })}</div></div>
-    <div class="field"><label>Tipo de material</label>
-      <div class="seg"><button class="p ${form.tipo === 'proyecto' ? 'on' : ''}" data-tipo="proyecto">Proyecto</button><button class="s ${form.tipo === 'spare' ? 'on' : ''}" data-tipo="spare">Spare</button></div></div>
+    ${m.consumible ? '' : `<div class="field"><label>Tipo de material</label>
+      <div class="seg"><button class="p ${form.tipo === 'proyecto' ? 'on' : ''}" data-tipo="proyecto">Proyecto</button><button class="s ${form.tipo === 'spare' ? 'on' : ''}" data-tipo="spare">Spare</button></div></div>`}
     <div class="field"><label>Cantidad${dev ? ' devuelta' : ''} (${u || 'ud'})</label>
       <div class="qty"><button data-step="-1">−</button><input id="f-cant" inputmode="decimal" placeholder="0" value="${esc(form.cantidad)}"><button data-step="1">+</button></div>
       <div class="row wrap" style="margin-top:6px">
         ${[10, 50, 100].map((n) => `<button class="btn sm ghost" data-add="${n}">+${n}</button>`).join('')}
-        ${dev ? '' : '<button class="btn sm ghost" data-all>Todo lo pendiente</button>'}
+        ${dev || m.consumible ? '' : '<button class="btn sm ghost" data-all>Todo lo pendiente</button>'}
       </div></div>
     <div class="field"><label>Observaciones de la línea</label><textarea id="f-obs" rows="2" placeholder="Opcional (obligatorio si se excede)">${esc(form.obs)}</textarea></div>
     <div id="f-warn"></div>
@@ -1015,7 +1116,13 @@ function planLinea(codigo, tipo, cantidad) {
 
   if (d.clase === 'devolucion') {
     const neto = round3((t.r[tipo][sub] || 0) - enVale(tipo));
-    if (q > neto) out.error = `${subName(sub)} solo tiene ${fmt(Math.max(0, neto))} de ${tipo} entregado.`;
+    if (q > neto) out.error = `${subName(sub)} solo tiene ${fmt(Math.max(0, neto))} ${esConsumible(codigo) ? '' : `de ${tipo} `}entregado.`;
+    return out;
+  }
+  if (esConsumible(codigo)) {
+    // Consumibles: se comprueba contra el stock (descontando lo que ya va en este vale)
+    const disp = round3(stockDe(codigo).disp - enVale('proyecto') - enVale('spare'));
+    if (q > disp) { out.warns.push(`Supera el stock disponible (${fmt(Math.max(0, disp))} ${S.matMap.get(codigo)?.unidad || ''}).`); out.exceso = true; }
     return out;
   }
   if (tipo === 'proyecto') {
@@ -1216,6 +1323,11 @@ function avisosEdicion(v, e) {
   for (const l of e.lineas) add(l.codigo, l.tipo, parseNum(l.cantidad));
   const out = [];
   for (const [c, d] of delta) {
+    if (esConsumible(c)) {
+      const s = stockDe(c), n = round3(d.proyecto + d.spare);
+      if (n > 0 && n > s.disp) out.push(`${c}: el stock quedaría en ${fmt(round3(s.disp - n))}.`);
+      continue;
+    }
     const t = matTotals(c);
     if (d.proyecto > 0 && t.pAll + d.proyecto > t.pTot) out.push(`${c}: el proyecto entregado quedaría en ${fmt(t.pAll + d.proyecto)} de ${fmt(t.pTot)}.`);
     if (d.spare > 0 && t.sAll + d.spare > t.sTot) out.push(`${c}: el spare entregado quedaría en ${fmt(t.sAll + d.spare)} de ${fmt(t.sTot)}.`);
@@ -1239,7 +1351,8 @@ function renderValeEdit() {
       return `<div class="mov">
         <div><span class="mono"><b>${esc(l.codigo)}</b></span> <span class="muted small">${esc(m?.descripcion || '')}</span></div>
         <div class="row" style="margin-top:6px">
-          <div class="seg grow"><button type="button" class="p ${l.tipo === 'proyecto' ? 'on' : ''}" data-etipo="${i}:proyecto">Proyecto</button><button type="button" class="s ${l.tipo === 'spare' ? 'on' : ''}" data-etipo="${i}:spare">Spare</button></div>
+          ${m?.consumible ? '<span class="grow"><span class="pill c">Consumible</span></span>'
+            : `<div class="seg grow"><button type="button" class="p ${l.tipo === 'proyecto' ? 'on' : ''}" data-etipo="${i}:proyecto">Proyecto</button><button type="button" class="s ${l.tipo === 'spare' ? 'on' : ''}" data-etipo="${i}:spare">Spare</button></div>`}
           <input class="e-cant" inputmode="decimal" data-ecant="${i}" value="${esc(l.cantidad)}" aria-label="Cantidad"><span class="small">${esc(m?.unidad || '')}</span>
         </div>
         <input class="e-obs" data-eobs="${i}" value="${esc(l.obs)}" placeholder="Observaciones de la línea">
@@ -1333,7 +1446,7 @@ function imprimirVale(v) {
         <thead><tr><th>#</th><th>Código</th><th>Descripción</th><th>Tipo</th><th>Cantidad</th><th>Ud</th></tr></thead>
         <tbody>${lineas.map((l, i) => {
           const m = S.matMap.get(l.codigo);
-          return `<tr><td>${i + 1}</td><td>${esc(l.codigo)}</td><td>${esc(m?.descripcion || '')}${l.observaciones ? `<div class="pv-obs">${esc(l.observaciones)}</div>` : ''}</td><td>${l.tipo === 'spare' ? 'Spare' : 'Proyecto'}</td><td class="n">${fmt(l.cantidad)}</td><td>${esc(m?.unidad || '')}</td></tr>`;
+          return `<tr><td>${i + 1}</td><td>${esc(l.codigo)}</td><td>${esc(m?.descripcion || '')}${l.observaciones ? `<div class="pv-obs">${esc(l.observaciones)}</div>` : ''}</td><td>${tipoTxt(l)}</td><td class="n">${fmt(l.cantidad)}</td><td>${esc(m?.unidad || '')}</td></tr>`;
         }).join('')}</tbody>
       </table>
       ${v.observaciones ? `<p><b>Observaciones:</b> ${esc(v.observaciones)}</p>` : ''}
@@ -1405,7 +1518,7 @@ async function onBomFile(e) {
     const nuevos = p.items.filter((i) => !old.has(i.codigo));
     const cambios = p.items.filter((i) => { const o = old.get(i.codigo); return o && (Number(o.cant_proyecto) !== i.cant_proyecto || Number(o.spare_cliente) + Number(o.spare_axial) !== i.spare_cliente + i.spare_axial); });
     const codes = new Set(p.items.map((i) => i.codigo));
-    const fuera = S.mats.filter((m) => m.activo !== false && !codes.has(m.codigo));
+    const fuera = S.mats.filter((m) => m.activo !== false && !m.consumible && !codes.has(m.codigo));
     const cab = p.cabeceras;
     box.innerHTML = `
       <div class="card" style="margin-top:10px">
@@ -1469,7 +1582,8 @@ async function exportExcel() {
     for (const s of subs) head.push(...(hayCupo ? [`${s.nombre} cupo`] : []), `${s.nombre} proyecto`, `${s.nombre} spare`);
     head.push('Entregado proyecto', 'Pendiente proyecto', '% proyecto', 'Entregado spare', 'Pendiente spare', 'Estado', 'En BOM');
     const rows = [head];
-    for (const m of S.mats) {
+    const bom = S.mats.filter((m) => !m.consumible); // los consumibles van en su propia hoja
+    for (const m of bom) {
       const t = matTotals(m.codigo);
       const row = [m.codigo, m.descripcion, m.unidad, Number(m.cant_proyecto), Number(m.spare_cliente), Number(m.spare_axial), t.sTot];
       for (const s of subs) row.push(...(hayCupo ? [cupo(m.codigo, s.id) ?? ''] : []), t.r.proyecto[s.id] || 0, t.r.spare[s.id] || 0);
@@ -1484,7 +1598,7 @@ async function exportExcel() {
 
     // Por subcontrata
     const ps = [['Subcontrata', 'Código', 'Descripción', 'Unidad', 'Cupo proyecto', 'Proyecto', 'Spare', 'Total', 'Pendiente de cupo']];
-    for (const s of subs) for (const m of S.mats) {
+    for (const s of subs) for (const m of bom) {
       const r = S.res.get(m.codigo); const c = cupo(m.codigo, s.id);
       const p = r?.proyecto[s.id] || 0, sp = r?.spare[s.id] || 0;
       if (p || sp || c) ps.push([s.nombre, m.codigo, m.descripcion, m.unidad, c ?? '', p, sp, round3(p + sp), c != null ? round3(c - p) : '']);
@@ -1510,7 +1624,7 @@ async function exportExcel() {
       const m = S.matMap.get(e.codigo); const v = vMap.get(e.vale_id);
       const dev = e.clase === 'devolucion';
       mv.push([e.id, v ? valeNum(v) : '', v?.fecha ? new Date(v.fecha + 'T12:00:00') : new Date(e.creado), subName(e.subcontrata_id), dev ? 'Devolución' : 'Entrega',
-        e.codigo, m?.descripcion || '', e.tipo === 'spare' ? 'Spare' : 'Proyecto', Number(e.cantidad), dev ? -Number(e.cantidad) : Number(e.cantidad), m?.unidad || '',
+        e.codigo, m?.descripcion || '', tipoTxt(e), Number(e.cantidad), dev ? -Number(e.cantidad) : Number(e.cantidad), m?.unidad || '',
         e.entregado_por || '', e.receptor || '', e.observaciones || '', e.requiere_aprobacion ? 'Sí' : 'No', e.aprobado_por || '',
         e.aprobado_fecha ? new Date(e.aprobado_fecha) : '', e.anulada ? 'Sí' : 'No', e.anulada_motivo || '', e.anulada_por || '']);
     }
@@ -1525,6 +1639,7 @@ async function exportExcel() {
       XLSX.utils.book_append_sheet(wb, sheetFrom(rp, [18, 14, ...subs.map(() => 15), 11]), 'Reparto trackers');
     }
 
+    hojasConsumibles(wb, subs);
     await hojasEquipos(wb);
     await hojaActividad(wb);
 

@@ -264,6 +264,11 @@ body.has-vale .toast { bottom: calc(var(--tabs-h) + var(--safe-b) + 76px); }
 .e-cant { width: 90px; padding: 9px 8px; text-align: right; font-weight: 700; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 16px; }
 .e-obs { width: 100%; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 14px; }
 
+/* v3.6: consumibles */
+.pill.c { background: #e6f1ec; color: #1f6b4a; }
+@media (prefers-color-scheme: dark) { .pill.c { background: #183326; color: #7fd1a8; } }
+.inv-seg button { padding: 10px; }
+
 /* Vale imprimible */
 #print-area { display: none; }
 @media print {
